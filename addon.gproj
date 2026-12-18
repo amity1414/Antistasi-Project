@@ -1,0 +1,8 @@
+GameProject {
+ ID "AntistasiProject"
+ GUID "6B254DA0A6117F32"
+ TITLE "Antistasi Project"
+ Dependencies {
+  "58D0FB3206B6F859"
+ }
+}
