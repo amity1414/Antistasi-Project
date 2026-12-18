@@ -39,7 +39,7 @@ class AGM_ZoneController : ScriptComponent
 	protected string m_sRebelFactionKey;
 
 	[Attribute("USSR", UIWidgets.EditBox, "Occupier faction key in FactionManager")]
-	protected string m_sOccupierFactionKey;
+	protected string m_sOccupierFactionKey = "USSR";
 
 	[Attribute("", UIWidgets.ResourcePickerThumbnail, "Group prefabs used for garrisons", "et")]
 	protected ref array<ResourceName> m_aGarrisonGroupPrefabs;
