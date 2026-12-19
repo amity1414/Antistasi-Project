@@ -44,6 +44,21 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 	[Attribute("5", UIWidgets.EditBox, "HR awarded when rebels capture a zone")]
 	protected int m_iCaptureRewardHR;
 
+	[Attribute("100", UIWidgets.Slider, "HR gained from captures, in percent (10 = harsh, 100 = normal)", "0 200 5")]
+	protected int m_iHRGainPercent;
+
+	[Attribute("1", UIWidgets.CheckBox, "End the game on victory / loss conditions")]
+	protected bool m_bEnableEndConditions;
+
+	[Attribute("FIA", UIWidgets.EditBox, "Rebel faction key (used for the end-game result)")]
+	protected string m_sRebelFactionKey;
+
+	[Attribute("25", UIWidgets.EditBox, "Loss happens when HR is 0 and funds are at or below this")]
+	protected int m_iLossFundsThreshold;
+
+	[Attribute("0", UIWidgets.CheckBox, "Fog of war: zones stay hidden until scouted")]
+	protected bool m_bFogOfWar;
+
 	[Attribute("1", UIWidgets.CheckBox, "Auto-save campaign when a zone changes ownership")]
 	protected bool m_bAutoSaveOnCapture;
 
@@ -61,6 +76,9 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 
 	[Attribute("agm_player_loadouts.json", UIWidgets.EditBox, "Loadout save file inside $profile:")]
 	protected string m_sLoadoutsSaveFile;
+
+	protected float m_fHRRemainder;
+	protected bool m_bGameEnded;
 
 	protected ref array<AGM_ZoneController> m_aRegisteredZones = {};
 	protected ref map<string, ref AGM_PlayerLoadoutEntry> m_mSavedLoadouts = new map<string, ref AGM_PlayerLoadoutEntry>();
@@ -187,6 +205,7 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 		m_iFunds -= cost;
 		Replication.BumpMe();
 		Print(string.Format("[GuerrillaMod] Spent %1%2 (Remaining: %1%3)", m_sCurrencySymbol, cost, m_iFunds));
+		CheckEndConditions();
 		return true;
 	}
 
@@ -199,12 +218,14 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 		if (ownedByRebels)
 		{
 			AddFunds(m_iCaptureRewardFunds);
-			AddHR(m_iCaptureRewardHR);
+			AddHR(ScaleHRGain(m_iCaptureRewardHR));
 			CheckWarLevelEscalation();
 		}
 
 		if (m_bAutoSaveOnCapture)
 			SaveCampaignState();
+
+		CheckEndConditions();
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -215,6 +236,7 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 
 		array<string> zoneNames = {};
 		array<bool> zoneOwned = {};
+		array<bool> zoneDiscovered = {};
 
 		foreach (AGM_ZoneController zone : m_aRegisteredZones)
 		{
@@ -223,6 +245,7 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 
 			zoneNames.Insert(zone.GetZoneName());
 			zoneOwned.Insert(zone.IsOwnedByRebels());
+			zoneDiscovered.Insert(zone.IsDiscoveredRaw());
 		}
 
 		SCR_JsonSaveContext ctx = new SCR_JsonSaveContext();
@@ -233,6 +256,7 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 		ctx.WriteValue("currencySymbol", m_sCurrencySymbol);
 		ctx.WriteValue("zoneNames", zoneNames);
 		ctx.WriteValue("zoneOwned", zoneOwned);
+		ctx.WriteValue("zoneDiscovered", zoneDiscovered);
 
 		string path = BuildSavePath(slotName);
 		bool ok = ctx.SaveToFile(path);
@@ -271,6 +295,7 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 		string currencySymbol;
 		array<string> zoneNames = {};
 		array<bool> zoneOwned = {};
+		array<bool> zoneDiscovered = {};
 
 		ctx.ReadValue("warLevel", warLevel);
 		ctx.ReadValue("humanResources", humanResources);
@@ -279,6 +304,7 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 		ctx.ReadValue("currencySymbol", currencySymbol);
 		ctx.ReadValue("zoneNames", zoneNames);
 		ctx.ReadValue("zoneOwned", zoneOwned);
+		ctx.ReadValue("zoneDiscovered", zoneDiscovered);
 
 		m_iWarLevel = Math.ClampInt(warLevel, 1, 10);
 		m_iHumanResources = Math.Max(0, humanResources);
@@ -293,11 +319,16 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 		Replication.BumpMe();
 
 		map<string, bool> savedOwnership = new map<string, bool>();
+		map<string, bool> savedDiscovered = new map<string, bool>();
 		int count = Math.Min(zoneNames.Count(), zoneOwned.Count());
 		for (int i = 0; i < count; i++)
 		{
-			if (!zoneNames[i].IsEmpty())
-				savedOwnership.Set(zoneNames[i], zoneOwned[i]);
+			if (zoneNames[i].IsEmpty())
+				continue;
+
+			savedOwnership.Set(zoneNames[i], zoneOwned[i]);
+			if (i < zoneDiscovered.Count())
+				savedDiscovered.Set(zoneNames[i], zoneDiscovered[i]);
 		}
 
 		foreach (AGM_ZoneController zone : m_aRegisteredZones)
@@ -308,6 +339,10 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 			bool owned = false;
 			if (savedOwnership.Find(zone.GetZoneName(), owned))
 				zone.ApplySavedOwnership(owned);
+
+			bool discovered = false;
+			if (savedDiscovered.Find(zone.GetZoneName(), discovered))
+				zone.ApplySavedDiscovered(discovered);
 		}
 
 		Print(string.Format("[GuerrillaMod] Loaded campaign (WarLevel=%1, HR=%2, Funds=%3%4, zones restored=%5)", m_iWarLevel, m_iHumanResources, m_sCurrencySymbol, m_iFunds, count));
@@ -506,6 +541,86 @@ class AGM_GuerrillaGameMode : SCR_BaseGameMode
 
 		Print(string.Format("[GuerrillaMod] Loaded %1 saved player loadouts.", m_mSavedLoadouts.Count()));
 		return true;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Applies the HR gain percentage. Fractions carry over so low percentages still pay out eventually.
+	int ScaleHRGain(int baseAmount)
+	{
+		m_fHRRemainder += baseAmount * (m_iHRGainPercent / 100.0);
+		int whole = Math.Floor(m_fHRRemainder);
+		m_fHRRemainder -= whole;
+		return whole;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	bool SpendHR(int amount)
+	{
+		if (!IsAuthority() || amount < 0)
+			return false;
+
+		if (m_iHumanResources < amount)
+			return false;
+
+		m_iHumanResources -= amount;
+		Replication.BumpMe();
+		Print(string.Format("[GuerrillaMod] Spent %1 HR (Remaining: %2)", amount, m_iHumanResources));
+		CheckEndConditions();
+		return true;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	bool IsFogOfWar() { return m_bFogOfWar; }
+
+	//------------------------------------------------------------------------------------------------
+	//! Victory: rebels own every registered zone. Loss: no HR left and funds exhausted.
+	void CheckEndConditions()
+	{
+		if (!IsAuthority() || !m_bEnableEndConditions || m_bGameEnded)
+			return;
+
+		int total = 0;
+		int rebelOwned = 0;
+		foreach (AGM_ZoneController zone : m_aRegisteredZones)
+		{
+			if (!zone)
+				continue;
+
+			total++;
+			if (zone.IsOwnedByRebels())
+				rebelOwned++;
+		}
+
+		if (total > 0 && rebelOwned == total)
+		{
+			EndCampaign(true);
+			return;
+		}
+
+		if (m_iHumanResources <= 0 && m_iFunds <= m_iLossFundsThreshold)
+			EndCampaign(false);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	protected void EndCampaign(bool victory)
+	{
+		m_bGameEnded = true;
+
+		int factionId = -1;
+		FactionManager factionMgr = GetGame().GetFactionManager();
+		if (factionMgr)
+		{
+			Faction rebels = factionMgr.GetFactionByKey(m_sRebelFactionKey);
+			if (rebels)
+				factionId = factionMgr.GetFactionIndex(rebels);
+		}
+
+		EGameOverTypes gameOverType = EGameOverTypes.EDITOR_FACTION_DEFEAT;
+		if (victory)
+			gameOverType = EGameOverTypes.EDITOR_FACTION_VICTORY;
+
+		Print(string.Format("[GuerrillaMod] Campaign ended. Victory=%1", victory));
+		EndGameMode(SCR_GameModeEndData.CreateSimple(gameOverType, -1, factionId));
 	}
 
 	//------------------------------------------------------------------------------------------------

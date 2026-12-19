@@ -8,6 +8,21 @@ enum EAGMZoneType
 	MILITARY_BASE
 }
 
+//! One garrison tier: used when the war level is at or above m_iMinWarLevel.
+//! The tier with the highest matching m_iMinWarLevel wins.
+[BaseContainerProps()]
+class AGM_GarrisonTier
+{
+	[Attribute("1", UIWidgets.Slider, "Minimum war level for this tier", "1 10 1")]
+	int m_iMinWarLevel;
+
+	[Attribute("", UIWidgets.ResourcePickerThumbnail, "Group (or composition) prefabs for this tier", "et")]
+	ref array<ResourceName> m_aGroupPrefabs;
+
+	[Attribute("2", UIWidgets.Slider, "Number of groups spawned at this tier", "0 12 1")]
+	int m_iGroups;
+}
+
 class AGM_ZoneControllerClass : ScriptComponentClass
 {
 }
@@ -39,13 +54,19 @@ class AGM_ZoneController : ScriptComponent
 	protected string m_sRebelFactionKey;
 
 	[Attribute("USSR", UIWidgets.EditBox, "Occupier faction key in FactionManager")]
-	protected string m_sOccupierFactionKey = "USSR";
+	protected string m_sOccupierFactionKey;
 
 	[Attribute("", UIWidgets.ResourcePickerThumbnail, "Group prefabs used for garrisons", "et")]
 	protected ref array<ResourceName> m_aGarrisonGroupPrefabs;
 
-	[Attribute("2", UIWidgets.Slider, "Number of groups to spawn for garrison", "0 10 1")]
+	[Attribute("2", UIWidgets.Slider, "Number of groups to spawn for garrison (used when no tier matches)", "0 10 1")]
 	protected int m_iDesiredGroups;
+
+	[Attribute("", UIWidgets.Object, "Garrison tiers by war level. Overrides the fields above when one matches.")]
+	protected ref array<ref AGM_GarrisonTier> m_aGarrisonTiers;
+
+	[RplProp()]
+	protected bool m_bDiscovered;
 
 	protected IEntity m_OwnerEntity;
 	protected bool m_bGarrisonSpawned;
@@ -138,6 +159,12 @@ class AGM_ZoneController : ScriptComponent
 		vector center = m_OwnerEntity.GetOrigin();
 		bool playerNear = IsAnyPlayerNear(center);
 
+		if (playerNear && !m_bDiscovered)
+		{
+			m_bDiscovered = true;
+			Replication.BumpMe();
+		}
+
 		// Occupiers only garrison zones they still own
 		if (playerNear && !m_bGarrisonSpawned && !m_bOwnedByRebels)
 		{
@@ -226,7 +253,11 @@ class AGM_ZoneController : ScriptComponent
 	//------------------------------------------------------------------------------------------------
 	protected void SpawnGarrison(vector center)
 	{
-		if (!m_aGarrisonGroupPrefabs || m_aGarrisonGroupPrefabs.IsEmpty() || m_iDesiredGroups <= 0)
+		array<ResourceName> prefabs;
+		int groupCount;
+		ResolveGarrisonForWarLevel(prefabs, groupCount);
+
+		if (!prefabs || prefabs.IsEmpty() || groupCount <= 0)
 			return;
 
 		BaseWorld world = m_OwnerEntity.GetWorld();
@@ -234,10 +265,10 @@ class AGM_ZoneController : ScriptComponent
 			return;
 
 		int spawned = 0;
-		for (int i = 0; i < m_iDesiredGroups; i++)
+		for (int i = 0; i < groupCount; i++)
 		{
-			int prefabIndex = Math.RandomInt(0, m_aGarrisonGroupPrefabs.Count());
-			ResourceName groupPrefab = m_aGarrisonGroupPrefabs[prefabIndex];
+			int prefabIndex = Math.RandomInt(0, prefabs.Count());
+			ResourceName groupPrefab = prefabs[prefabIndex];
 			if (groupPrefab.IsEmpty())
 				continue;
 
@@ -245,7 +276,7 @@ class AGM_ZoneController : ScriptComponent
 			if (!res || !res.IsValid())
 				continue;
 
-			float angle = ((Math.PI * 2) / m_iDesiredGroups) * i;
+			float angle = ((Math.PI * 2) / groupCount) * i;
 			float radius = Math.RandomFloat(15.0, Math.Max(20.0, m_fCaptureRadius * 0.6));
 			vector spawnPos = center + Vector(Math.Cos(angle) * radius, 0, Math.Sin(angle) * radius);
 			spawnPos[1] = world.GetSurfaceY(spawnPos[0], spawnPos[2]);
@@ -265,6 +296,43 @@ class AGM_ZoneController : ScriptComponent
 
 		m_bGarrisonSpawned = spawned > 0;
 		Print(string.Format("[GuerrillaMod] Spawned %1 garrison groups at '%2'", spawned, m_sZoneName));
+	}
+
+	//------------------------------------------------------------------------------------------------
+	//! Picks the garrison for the current war level. Bases and outposts get extra groups.
+	protected void ResolveGarrisonForWarLevel(out array<ResourceName> prefabs, out int groupCount)
+	{
+		prefabs = m_aGarrisonGroupPrefabs;
+		groupCount = m_iDesiredGroups;
+
+		int warLevel = 1;
+		AGM_GuerrillaGameMode gm = AGM_GuerrillaGameMode.GetGuerrillaInstance();
+		if (gm)
+			warLevel = gm.GetWarLevel();
+
+		AGM_GarrisonTier best;
+		if (m_aGarrisonTiers)
+		{
+			foreach (AGM_GarrisonTier tier : m_aGarrisonTiers)
+			{
+				if (!tier || tier.m_iMinWarLevel > warLevel)
+					continue;
+
+				if (!best || tier.m_iMinWarLevel > best.m_iMinWarLevel)
+					best = tier;
+			}
+		}
+
+		if (best && best.m_aGroupPrefabs && !best.m_aGroupPrefabs.IsEmpty())
+		{
+			prefabs = best.m_aGroupPrefabs;
+			groupCount = best.m_iGroups;
+		}
+
+		if (m_eZoneType == EAGMZoneType.MILITARY_BASE)
+			groupCount += 2;
+		else if (m_eZoneType == EAGMZoneType.OUTPOST)
+			groupCount += 1;
 	}
 
 	//------------------------------------------------------------------------------------------------
@@ -313,6 +381,27 @@ class AGM_ZoneController : ScriptComponent
 		AGM_GuerrillaGameMode gm = AGM_GuerrillaGameMode.GetGuerrillaInstance();
 		if (gm)
 			gm.OnZoneOwnershipChanged(this, owned);
+	}
+
+	//------------------------------------------------------------------------------------------------
+	void ApplySavedDiscovered(bool discovered)
+	{
+		m_bDiscovered = discovered;
+		Replication.BumpMe();
+	}
+
+	//------------------------------------------------------------------------------------------------
+	bool IsDiscoveredRaw() { return m_bDiscovered; }
+
+	//------------------------------------------------------------------------------------------------
+	//! Map code should call this: with fog of war on, a zone shows only once scouted or captured
+	bool IsVisibleToRebels()
+	{
+		AGM_GuerrillaGameMode gm = AGM_GuerrillaGameMode.GetGuerrillaInstance();
+		if (!gm || !gm.IsFogOfWar())
+			return true;
+
+		return m_bDiscovered || m_bOwnedByRebels;
 	}
 
 	//------------------------------------------------------------------------------------------------
